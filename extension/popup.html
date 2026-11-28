@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YouTube RU Subtitles</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-logo-wrap">
+          <img src="icons/icon48.png" alt="RU" class="brand-logo">
+        </div>
+        <div class="brand-copy">
+          <h1 class="brand-title">YouTube RU Subtitles</h1>
+          <p class="brand-sub">AI-перевод · LRCLIB · Whisper GPU</p>
+        </div>
+      </div>
+      <label class="switch" title="Включить или выключить субтитры (Alt + R в плеере)">
+        <input type="checkbox" id="enabledToggle">
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card video-card" id="videoCard">
+      <div class="video-head">
+        <span class="badge badge-neutral" id="sourceBadge">
+          <span class="badge-dot"></span>
+          <span id="sourceBadgeText">Нет активного видео</span>
+        </span>
+        <span class="engine-tag" id="engineBadge"></span>
+      </div>
+
+      <div class="video-title" id="videoTitle">Откройте видео на YouTube для показа субтитров</div>
+
+      <div class="progress-wrap" id="progressWrap" hidden>
+        <div class="progress-bar">
+          <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="statusText">Ожидание...</span>
+          <span id="progressPct">0%</span>
+        </div>
+      </div>
+
+      <div class="error-box" id="videoErrorBox" hidden></div>
+
+      <div class="mode-segment" role="group" aria-label="Режим отображения">
+        <button type="button" class="seg-btn" data-mode="dual">RU + EN</button>
+        <button type="button" class="seg-btn" data-mode="ru">Только RU</button>
+        <button type="button" class="seg-btn" data-mode="en">Только EN</button>
+      </div>
+
+      <div class="action-row">
+        <button type="button" class="btn btn-whisper" id="forceWhisperBtn" title="Распознать аудио через локальный сервер (LRCLIB / Вокал + Whisper)">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2v12M5 5v6M11 4v8M2 6.5v3M14 6.5v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+          <span>Whisper</span>
+        </button>
+        <button type="button" class="btn btn-secondary" id="retranslateBtn" title="Очистить кэш и перевести заново текущее видео">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72M13.5 3v2.8h-2.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Заново</span>
+        </button>
+        <button type="button" class="btn btn-secondary" id="exportSrtBtn" title="Скачать готовые субтитры в формате .srt">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M3 12.8h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>.SRT</span>
+        </button>
+      </div>
+
+      <div class="sync-row" title="Сдвиг для этого видео (Shift+клик — шаг ±1.0с; в плеере Alt+[ и Alt+])">
+        <div class="sync-meta">
+          <span class="sync-label">Тайминг видео</span>
+          <span class="sync-kbd">Alt + [ / ]</span>
+        </div>
+        <div class="sync-controls">
+          <button type="button" class="btn sync-btn" id="syncMinusBtn" title="На 0.2с раньше (Shift+клик: −1.0с)">−0.2с</button>
+          <button type="button" class="btn sync-val-btn" id="syncResetBtn" title="Нажмите для сброса на 0.0с">0.0с</button>
+          <button type="button" class="btn sync-btn" id="syncPlusBtn" title="На 0.2с позже (Shift+клик: +1.0с)">+0.2с</button>
+        </div>
+      </div>
+    </section>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="gemini">
+        <svg class="ico-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M3 4h7M6.5 2.5V4m2 0c-.4 2.4-2 4.6-4.5 5.8M5.2 6.8c.9 1.2 2.2 2.3 3.6 3M9.5 13.5l2.2-5.5 2.3 5.5m-3.8-1.6h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Перевод</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="appearance">
+        <svg class="ico-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M5 10.2h6M6.2 8h3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+        <span>Экран</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="whisper">
+        <svg class="ico-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="3" y="2.5" width="10" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          <rect x="3" y="9" width="10" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          <circle cx="5.3" cy="4.75" r="0.7" fill="currentColor"/>
+          <circle cx="5.3" cy="11.25" r="0.7" fill="currentColor"/>
+        </svg>
+        <span>Сервер</span>
+      </button>
+    </nav>
+
+    <section class="tab-panel active" id="tab-gemini">
+      <div class="card">
+        <div class="field">
+          <label for="translationStyle">Стиль и подача перевода</label>
+          <select id="translationStyle">
+            <option value="auto">Авто — по жанру видео (музыка / IT / речь)</option>
+            <option value="lyrics">Песни и рэп — точный смысл, сленг, панчи</option>
+            <option value="lyrics_rhyme">Поэтический — с ритмом и рифмой</option>
+            <option value="natural">Разговорный — влоги, шоу, подкасты</option>
+            <option value="tech">Технический — IT, гайды, наука</option>
+            <option value="literary">Литературный — видеоэссе и кино</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="customPrompt">Глоссарий / пожелания <span class="opt-tag">опционально</span></label>
+          <textarea id="customPrompt" rows="2" placeholder="Напр.: обращение на «ты»; «bars» переводить как «панчи»"></textarea>
+        </div>
+
+        <div class="api-accordion" id="apiAccordion">
+          <button type="button" class="api-summary" id="apiSummaryBtn">
+            <span class="api-summary-left">
+              <span class="api-dot" id="apiStatusDot"></span>
+              <span id="apiSummaryText">Настроить Gemini API ключ</span>
+            </span>
+            <span class="api-summary-right">
+              <span id="apiSummaryAction">Открыть</span>
+              <svg class="ico-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.5 6.2L8 9.8l3.5-3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+          </button>
+
+          <div class="api-details" id="apiDetailsBody">
+            <div class="field mt-8">
+              <div class="field-label-row">
+                <label for="geminiApiKey">Google Gemini API ключ</label>
+                <button type="button" class="link-btn" id="testKeyBtn">Проверить ключ</button>
+              </div>
+              <div class="input-group">
+                <input type="password" id="geminiApiKey" placeholder="AIzaSy..." autocomplete="off">
+                <button type="button" class="icon-btn" id="toggleKeyVisBtn" title="Показать / скрыть ключ">
+                  <svg class="ico" id="eyeOpenIcon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M1.8 8S4 3.8 8 3.8 14.2 8 14.2 8 12 12.2 8 12.2 1.8 8 1.8 8z" stroke="currentColor" stroke-width="1.4"/>
+                    <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.4"/>
+                  </svg>
+                  <svg class="ico" id="eyeClosedIcon" viewBox="0 0 16 16" fill="none" aria-hidden="true" hidden>
+                    <path d="M2.2 2.2l11.6 11.6M6.5 6.6a2 2 0 0 0 2.9 2.8M3.6 5.2C2.5 6.3 1.8 8 1.8 8A7.6 7.6 0 0 0 8 12.2c1.2 0 2.3-.3 3.2-.8M6.3 4c.5-.1 1.1-.2 1.7-.2 4 0 6.2 4.2 6.2 4.2a8.6 8.6 0 0 1-1.9 2.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                  </svg>
+                </button>
+              </div>
+              <div class="hint" id="keyTestResult" hidden></div>
+            </div>
+
+            <div class="field">
+              <div class="field-label-row">
+                <label for="geminiModelSelect">Модель Gemini</label>
+                <button type="button" class="link-btn" id="refreshModelsBtn">Обновить список</button>
+              </div>
+              <select id="geminiModelSelect"></select>
+              <input type="text" id="customModelInput" class="mt-6" placeholder="ID модели, напр. gemini-3.8-flash" hidden>
+            </div>
+
+            <label class="checkbox-row">
+              <input type="checkbox" id="useFreeFallback">
+              <span>Google Translate, если ключ не задан</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="tab-appearance">
+      <div class="card">
+        <div class="preview-stage" id="previewStage" title="Живое превью субтитров (в плеере плашку также можно перетаскивать мышкой)">
+          <span class="preview-hint">Превью · клик в плеере копирует</span>
+          <div class="preview-subs-box" id="previewSubsBox">
+            <div class="preview-line-primary" id="previewPrimary">Ведь в моём ДНК — верность и честь</div>
+            <div class="preview-line-secondary" id="previewSecondary">Got loyalty, got royalty inside my DNA</div>
+          </div>
+        </div>
+
+        <label class="checkbox-row mb-10">
+          <input type="checkbox" id="ruFirstToggle">
+          <span>Показывать русский сверху, оригинал снизу</span>
+        </label>
+
+        <div class="slider-grid">
+          <div class="slider-field">
+            <div class="field-label-row">
+              <label for="fontSizeRu">Русский шрифт</label>
+              <span class="val-pill" id="fontSizeRuVal">24 px</span>
+            </div>
+            <input type="range" id="fontSizeRu" min="14" max="42" step="1">
+          </div>
+
+          <div class="slider-field">
+            <div class="field-label-row">
+              <label for="fontSizeEn">Английский шрифт</label>
+              <span class="val-pill" id="fontSizeEnVal">16 px</span>
+            </div>
+            <input type="range" id="fontSizeEn" min="11" max="30" step="1">
+          </div>
+
+          <div class="slider-field">
+            <div class="field-label-row">
+              <label for="bgOpacity">Прозрачность фона</label>
+              <span class="val-pill" id="bgOpacityVal">72%</span>
+            </div>
+            <input type="range" id="bgOpacity" min="0" max="95" step="5">
+          </div>
+
+          <div class="slider-field">
+            <div class="field-label-row">
+              <label for="bottomOffsetPct">Высота от низа</label>
+              <span class="val-pill" id="bottomOffsetPctVal">8%</span>
+            </div>
+            <input type="range" id="bottomOffsetPct" min="2" max="32" step="1">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="tab-whisper">
+      <div class="card">
+        <div class="field-label-row mb-8">
+          <span class="section-title">Локальный GPU-сервер</span>
+          <button type="button" class="link-btn" id="checkWhisperBtn">Проверить связь</button>
+        </div>
+
+        <div class="whisper-status" id="whisperHealthStatus">
+          <span class="whisper-dot"></span>
+          <span id="whisperHealthText">Проверка подключения...</span>
+        </div>
+
+        <div class="field mt-10">
+          <label for="whisperModel">Модель распознавания Whisper</label>
+          <select id="whisperModel">
+            <option value="large-v3-turbo">large-v3-turbo — максимум точности на RTX GPU</option>
+            <option value="medium">medium — сбалансированная</option>
+            <option value="small">small — быстрая</option>
+            <option value="base">base — лёгкая для CPU</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="whisperServerUrl">Адрес локального сервера</label>
+          <input type="text" id="whisperServerUrl" placeholder="http://127.0.0.1:8765">
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="autoWhisperToggle">
+          <span>Автоматически включать Whisper, если субтитров нет</span>
+        </label>
+      </div>
+    </section>
+  </div>
+
+  <script src="src/translator.js"></script>
+  <script src="src/popup.js"></script>
+</body>
+</html>

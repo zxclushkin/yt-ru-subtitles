@@ -1,0 +1,29 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+server/.venv/
+__pycache__/
+*.py[cod]
+
+# Runtime caches, temp audio, and auto-downloaded ML weights
+server/cache/
+server/tmp/
+server/models/
+*.onnx
+*.onnx.part
+*.bin
+*.pt
+*.webm
+*.m4a
+*.mp3
+*.wav
+
+# Node / IDE / OS
+node_modules/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
