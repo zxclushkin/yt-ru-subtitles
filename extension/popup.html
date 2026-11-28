@@ -94,6 +94,13 @@
         </svg>
         <span>Перевод</span>
       </button>
+      <button type="button" class="tab-btn" data-tab="download" id="downloadTabBtn">
+        <svg class="ico-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M3 12.8h10" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>Скачать</span>
+        <span class="tab-live-dot" id="dlTabLiveDot" hidden></span>
+      </button>
       <button type="button" class="tab-btn" data-tab="appearance">
         <svg class="ico-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/>
@@ -179,6 +186,83 @@
               <input type="checkbox" id="useFreeFallback">
               <span>Google Translate, если ключ не задан</span>
             </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="tab-download">
+      <div class="card">
+        <div class="field-label-row mb-8">
+          <span class="section-title">Загрузка с YouTube</span>
+          <button type="button" class="link-btn" id="dlRefreshInfoBtn">Обновить форматы</button>
+        </div>
+
+        <div class="dl-offline-box" id="dlOfflineBox" hidden>
+          <span>Локальный сервер оффлайн — запустите <code>server/start_server.bat</code></span>
+          <button type="button" class="link-btn" id="dlRetryHealthBtn">Проверить</button>
+        </div>
+
+        <div class="field">
+          <div class="field-label-row">
+            <label for="dlUrlInput">Ссылка на видео</label>
+            <span class="dl-meta-pill" id="dlDurationBadge" hidden></span>
+          </div>
+          <input type="text" id="dlUrlInput" placeholder="https://www.youtube.com/watch?v=... (или откройте видео)">
+        </div>
+
+        <div class="dl-mode-segment" role="group" aria-label="Формат загрузки">
+          <button type="button" class="dl-mode-btn active" data-dl-mode="video">Видео MP4</button>
+          <button type="button" class="dl-mode-btn" data-dl-mode="audio_mp3">Аудио MP3</button>
+          <button type="button" class="dl-mode-btn" data-dl-mode="audio_m4a">Аудио M4A</button>
+        </div>
+
+        <div class="field" id="dlQualityField">
+          <div class="field-label-row">
+            <label for="dlQualitySelect">Качество видео</label>
+            <span class="val-pill" id="dlEstSizeLabel"></span>
+          </div>
+          <select id="dlQualitySelect">
+            <option value="1080">1080p · Full HD (MP4)</option>
+            <option value="best">Максимум (4K / 2K / 1080p)</option>
+            <option value="720">720p · HD (MP4)</option>
+            <option value="480">480p · SD (MP4)</option>
+            <option value="360">360p · Эконом (MP4)</option>
+          </select>
+        </div>
+
+        <div class="dl-audio-summary" id="dlAudioSummary" hidden>
+          <span id="dlAudioSummaryText">MP3 · 320 kbps (высокое качество)</span>
+        </div>
+
+        <label class="checkbox-row dl-subs-check" id="dlEmbedSubsWrap">
+          <input type="checkbox" id="dlEmbedSubsToggle">
+          <span>Вшить русские субтитры в MP4</span>
+          <span class="dl-subs-tag" id="dlEmbedSubsTag"></span>
+        </label>
+
+        <button type="button" class="btn btn-download-primary" id="dlStartBtn">
+          <svg class="ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M3 12.8h10" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="dlStartBtnText">Скачать видео (MP4)</span>
+        </button>
+
+        <div class="dl-job-card" id="dlJobCard" hidden>
+          <div class="dl-job-head">
+            <span class="dl-job-stage" id="dlJobStage">Подготовка...</span>
+            <span class="dl-job-pct" id="dlJobPct">0%</span>
+          </div>
+          <div class="progress-bar" id="dlJobBarWrap">
+            <div class="progress-fill" id="dlJobBarFill" style="width: 0%"></div>
+          </div>
+          <div class="dl-job-meta">
+            <span id="dlJobDetail">Ожидание ответа сервера...</span>
+            <button type="button" class="link-btn dl-cancel-btn" id="dlCancelBtn" hidden>Отмена</button>
+          </div>
+          <div class="dl-job-actions" id="dlJobActions" hidden>
+            <button type="button" class="btn btn-secondary" id="dlShowFolderBtn">Показать в папке</button>
+            <button type="button" class="btn btn-secondary" id="dlSaveAgainBtn">Сохранить снова</button>
           </div>
         </div>
       </div>

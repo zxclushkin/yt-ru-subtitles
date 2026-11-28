@@ -5,14 +5,16 @@ server/.venv/
 __pycache__/
 *.py[cod]
 
-# Runtime caches, temp audio, and auto-downloaded ML weights
+# Runtime caches, temp audio, downloads, and auto-downloaded ML weights
 server/cache/
 server/tmp/
+server/downloads/
 server/models/
 *.onnx
 *.onnx.part
 *.bin
 *.pt
+*.mp4
 *.webm
 *.m4a
 *.mp3

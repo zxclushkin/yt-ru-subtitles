@@ -11,6 +11,7 @@ sys.path.insert(0, str(SERVER_DIR))
 
 import server  # noqa: E402
 import music_pipeline  # noqa: E402
+import downloader  # noqa: E402
 
 
 class TestServerHelpers(unittest.TestCase):
@@ -167,6 +168,52 @@ class TestServerHelpers(unittest.TestCase):
         self.assertEqual(len(trimmed), 1)
         self.assertEqual(trimmed[0]["text"], "When I was young, me and my mama had beef")
 
+    def test_downloader_url_normalization_filename_and_format_summary(self):
+        # Supports youtube.com/watch, youtu.be, shorts, live, and rejects non-YouTube URLs
+        self.assertEqual(
+            downloader.normalize_youtube_url("https://youtu.be/-tJYN-eG1zk?t=12"),
+            ("-tJYN-eG1zk", "https://www.youtube.com/watch?v=-tJYN-eG1zk"),
+        )
+        self.assertEqual(
+            downloader.normalize_youtube_url("https://www.youtube.com/shorts/abcDEF12345"),
+            ("abcDEF12345", "https://www.youtube.com/watch?v=abcDEF12345"),
+        )
+        self.assertEqual(downloader.normalize_youtube_url("https://evil.example.com/watch?v=12345678901"), (None, None))
+
+        # Safe filename & RFC 5987 Content-Disposition for Cyrillic/Windows forbidden chars
+        safe = downloader.sanitize_filename('Queen: "We Will Rock You" / Клип?', "mp4")
+        self.assertEqual(safe, "Queen We Will Rock You Клип.mp4")
+        cd = downloader.build_content_disposition(safe)
+        self.assertIn("attachment;", cd)
+        self.assertIn("filename*=UTF-8''", cd)
+
+        # Deduplicated format summarization
+        fake_info = {
+            "id": "-tJYN-eG1zk",
+            "title": "Queen - We Will Rock You",
+            "channel": "Queen Official",
+            "duration": 135,
+            "thumbnail": "https://i.ytimg.com/vi/-tJYN-eG1zk/maxresdefault.jpg",
+            "formats": [
+                {"vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 2_200_000, "abr": 128},
+                {"vcodec": "avc1.640028", "acodec": "none", "ext": "mp4", "height": 1080, "fps": 30, "filesize": 20_000_000, "tbr": 1200},
+                {"vcodec": "vp9", "acodec": "none", "ext": "webm", "height": 1080, "fps": 30, "filesize": 18_000_000, "tbr": 1100},
+                {"vcodec": "avc1.4d401f", "acodec": "none", "ext": "mp4", "height": 720, "fps": 30, "filesize": 10_000_000, "tbr": 600},
+            ],
+        }
+        summary = downloader.summarize_video_formats(fake_info)
+        self.assertEqual(summary["durationSec"], 135)
+        self.assertEqual([q["id"] for q in summary["qualities"]], ["1080", "720"])
+        self.assertEqual(summary["qualities"][0]["estBytes"], 22_200_000)
+        self.assertEqual(len(summary["audioOptions"]), 2)
+
+        # Format selector builds H.264+AAC priority for <=1080p and MP3 extractor for audio_mp3
+        opts_1080 = downloader.build_ytdlp_options("video", "1080", "out.%(ext)s")
+        self.assertIn("avc1", opts_1080["format"])
+        self.assertEqual(opts_1080["merge_output_format"], "mp4")
+        opts_mp3 = downloader.build_ytdlp_options("audio_mp3", "best", "out.%(ext)s")
+        self.assertEqual(opts_mp3["postprocessors"][0]["preferredcodec"], "mp3")
+
 
 class TestServerEndpoints(AioHTTPTestCase):
     async def get_application(self):
@@ -201,6 +248,47 @@ class TestServerEndpoints(AioHTTPTestCase):
         )
         self.assertEqual(resp.status, 404)
         self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "chrome-extension://xyz")
+
+    async def test_download_endpoints_validation_and_file_serving(self):
+        bad = await self.client.post("/api/download", json={"url": "https://not-youtube.com/watch?v=12345678901"})
+        self.assertEqual(bad.status, 400)
+
+        missing = await self.client.get("/api/downloads/no_such_job")
+        self.assertEqual(missing.status, 404)
+
+        # Verify completed download job streams file with RFC 5987 header and hides internal filePath
+        sample_file = server.DOWNLOADS_DIR / "unit_test_sample.mp4"
+        sample_file.write_bytes(b"FAKE_MP4_DATA_12345")
+        job_id = "unit_test_dl_job"
+        try:
+            with server.download_jobs_lock:
+                server.download_jobs[job_id] = {
+                    "jobId": job_id,
+                    "videoId": "-tJYN-eG1zk",
+                    "status": "completed",
+                    "stage": "completed",
+                    "progress": 100,
+                    "filename": "Queen Клип [720p].mp4",
+                    "filePath": str(sample_file),
+                    "fileSize": 19,
+                    "ext": "mp4",
+                }
+            st = await self.client.get(f"/api/downloads/{job_id}")
+            self.assertEqual(st.status, 200)
+            st_data = await st.json()
+            self.assertNotIn("filePath", st_data)
+            self.assertEqual(st_data["downloadUrl"], f"/api/downloads/{job_id}/file")
+
+            file_resp = await self.client.get(f"/api/downloads/{job_id}/file")
+            self.assertEqual(file_resp.status, 200)
+            self.assertIn("filename*=UTF-8''", file_resp.headers.get("Content-Disposition", ""))
+            body = await file_resp.read()
+            self.assertEqual(body, b"FAKE_MP4_DATA_12345")
+        finally:
+            with server.download_jobs_lock:
+                server.download_jobs.pop(job_id, None)
+            if sample_file.exists():
+                sample_file.unlink()
 
     async def test_transcribe_uses_disk_cache_when_present(self):
         orig_whisper_avail = server.WHISPER_AVAILABLE

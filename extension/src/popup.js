@@ -13,6 +13,18 @@
   let apiAccordionInitialized = false;
   const attemptedInjectTabs = new Set();
 
+  // Video downloader UI state
+  let dlMode = 'video'; // 'video' | 'audio_mp3' | 'audio_m4a'
+  let dlSelectedQuality = '1080';
+  let dlVideoInfo = null;
+  let dlInfoLoadedForUrl = '';
+  let dlInfoLoading = false;
+  let dlUrlManuallyEdited = false;
+  let dlServerOnline = true;
+  let dlActiveJob = null;
+  let dlTrackedJobId = null;
+  let dlUrlDebounce = null;
+
   const el = {
     enabledToggle: document.getElementById('enabledToggle'),
     sourceBadge: document.getElementById('sourceBadge'),
@@ -67,7 +79,35 @@
     whisperHealthText: document.getElementById('whisperHealthText'),
     whisperModel: document.getElementById('whisperModel'),
     whisperServerUrl: document.getElementById('whisperServerUrl'),
-    autoWhisperToggle: document.getElementById('autoWhisperToggle')
+    autoWhisperToggle: document.getElementById('autoWhisperToggle'),
+    // Video Downloader tab
+    dlTabLiveDot: document.getElementById('dlTabLiveDot'),
+    dlRefreshInfoBtn: document.getElementById('dlRefreshInfoBtn'),
+    dlOfflineBox: document.getElementById('dlOfflineBox'),
+    dlRetryHealthBtn: document.getElementById('dlRetryHealthBtn'),
+    dlUrlInput: document.getElementById('dlUrlInput'),
+    dlDurationBadge: document.getElementById('dlDurationBadge'),
+    dlModeButtons: Array.from(document.querySelectorAll('.dl-mode-btn')),
+    dlQualityField: document.getElementById('dlQualityField'),
+    dlQualitySelect: document.getElementById('dlQualitySelect'),
+    dlEstSizeLabel: document.getElementById('dlEstSizeLabel'),
+    dlAudioSummary: document.getElementById('dlAudioSummary'),
+    dlAudioSummaryText: document.getElementById('dlAudioSummaryText'),
+    dlEmbedSubsWrap: document.getElementById('dlEmbedSubsWrap'),
+    dlEmbedSubsToggle: document.getElementById('dlEmbedSubsToggle'),
+    dlEmbedSubsTag: document.getElementById('dlEmbedSubsTag'),
+    dlStartBtn: document.getElementById('dlStartBtn'),
+    dlStartBtnText: document.getElementById('dlStartBtnText'),
+    dlJobCard: document.getElementById('dlJobCard'),
+    dlJobStage: document.getElementById('dlJobStage'),
+    dlJobPct: document.getElementById('dlJobPct'),
+    dlJobBarWrap: document.getElementById('dlJobBarWrap'),
+    dlJobBarFill: document.getElementById('dlJobBarFill'),
+    dlJobDetail: document.getElementById('dlJobDetail'),
+    dlCancelBtn: document.getElementById('dlCancelBtn'),
+    dlJobActions: document.getElementById('dlJobActions'),
+    dlShowFolderBtn: document.getElementById('dlShowFolderBtn'),
+    dlSaveAgainBtn: document.getElementById('dlSaveAgainBtn')
   };
 
   function sendMessage(msg) {
@@ -237,12 +277,308 @@
   function extractVideoIdFromUrl(urlStr) {
     try {
       const u = new URL(urlStr);
-      if (!u.hostname.includes('youtube.com')) return null;
+      const host = u.hostname.toLowerCase();
+      if (host === 'youtu.be' || host === 'www.youtu.be') {
+        const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+        return /^[a-zA-Z0-9_-]{6,32}$/.test(seg) ? seg : null;
+      }
+      if (!host.includes('youtube.com')) return null;
       if (u.pathname === '/watch') return u.searchParams.get('v');
-      const m = u.pathname.match(/\/(?:shorts|live)\/([a-zA-Z0-9_-]{6,})/);
+      const m = u.pathname.match(/\/(?:shorts|live|embed)\/([a-zA-Z0-9_-]{6,32})/);
       return m ? m[1] : null;
     } catch (_) {
       return null;
+    }
+  }
+
+  function formatBytesRu(bytes) {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '';
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} МБ`;
+    if (n >= 1024) return `${Math.round(n / 1024)} КБ`;
+    return `${n} Б`;
+  }
+
+  function formatDurationBadge(sec) {
+    const total = Math.max(0, Math.round(Number(sec) || 0));
+    if (!total) return '';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (x) => String(x).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  function getDownloadTarget() {
+    const inputVal = (el.dlUrlInput && el.dlUrlInput.value.trim()) || '';
+    if (inputVal) {
+      const vid = extractVideoIdFromUrl(inputVal);
+      if (vid) {
+        const matchesActive = activeVideo && activeVideo.videoId === vid;
+        return {
+          videoId: vid,
+          url: inputVal,
+          title: (matchesActive && ((activeVideoState && activeVideoState.title) || activeVideo.title)) || (dlVideoInfo && dlVideoInfo.title) || ''
+        };
+      }
+      return { videoId: '', url: inputVal, title: '' };
+    }
+    if (activeVideo && activeVideo.videoId) {
+      return {
+        videoId: activeVideo.videoId,
+        url: activeVideo.url || `https://www.youtube.com/watch?v=${activeVideo.videoId}`,
+        title: (activeVideoState && activeVideoState.title) || activeVideo.title || ''
+      };
+    }
+    return null;
+  }
+
+  function renderDownloadQualityOptions() {
+    const prevVal = el.dlQualitySelect.value || dlSelectedQuality || '1080';
+    el.dlQualitySelect.innerHTML = '';
+
+    const qualities =
+      dlVideoInfo && Array.isArray(dlVideoInfo.qualities) && dlVideoInfo.qualities.length > 0
+        ? dlVideoInfo.qualities
+        : [
+            { id: '1080', label: '1080p · Full HD', estBytes: 0 },
+            { id: '720', label: '720p · HD', estBytes: 0 },
+            { id: '480', label: '480p · SD', estBytes: 0 },
+            { id: '360', label: '360p · Эконом', estBytes: 0 }
+          ];
+
+    for (const q of qualities) {
+      const opt = document.createElement('option');
+      opt.value = q.id;
+      const sizeStr = q.estBytes ? ` (~${formatBytesRu(q.estBytes)})` : '';
+      opt.textContent = `${q.label}${sizeStr}`;
+      el.dlQualitySelect.appendChild(opt);
+    }
+
+    const bestOpt = document.createElement('option');
+    bestOpt.value = 'best';
+    bestOpt.textContent = 'Максимум (лучшее доступное)';
+    el.dlQualitySelect.appendChild(bestOpt);
+
+    if (Array.from(el.dlQualitySelect.options).some((o) => o.value === prevVal)) {
+      el.dlQualitySelect.value = prevVal;
+    } else if (qualities.some((q) => q.id === '1080')) {
+      el.dlQualitySelect.value = '1080';
+    } else {
+      el.dlQualitySelect.value = qualities[0].id;
+    }
+    dlSelectedQuality = el.dlQualitySelect.value;
+  }
+
+  function updateDownloadControlsUi() {
+    if (!el.dlStartBtn) return;
+    el.dlOfflineBox.hidden = dlServerOnline;
+
+    const isVideo = dlMode === 'video';
+    el.dlQualityField.hidden = !isVideo;
+    el.dlAudioSummary.hidden = isVideo;
+    el.dlEmbedSubsWrap.hidden = !isVideo;
+
+    for (const btn of el.dlModeButtons) {
+      btn.classList.toggle('active', btn.dataset.dlMode === dlMode);
+    }
+
+    const target = getDownloadTarget();
+    const hasValidTarget = Boolean(target && target.videoId);
+
+    // Update estimated size hint
+    let selectedSizeStr = '';
+    if (isVideo) {
+      const qVal = el.dlQualitySelect.value || dlSelectedQuality;
+      const found =
+        dlVideoInfo && Array.isArray(dlVideoInfo.qualities)
+          ? dlVideoInfo.qualities.find((q) => q.id === qVal)
+          : null;
+      selectedSizeStr = found && found.estBytes ? `~${formatBytesRu(found.estBytes)}` : '';
+      el.dlEstSizeLabel.textContent = dlInfoLoading ? 'загрузка...' : selectedSizeStr;
+    } else {
+      const foundAudio =
+        dlVideoInfo && Array.isArray(dlVideoInfo.audioOptions)
+          ? dlVideoInfo.audioOptions.find((a) => a.id === dlMode)
+          : null;
+      selectedSizeStr = foundAudio && foundAudio.estBytes ? `~${formatBytesRu(foundAudio.estBytes)}` : '';
+      if (dlMode === 'audio_mp3') {
+        el.dlAudioSummaryText.textContent = `MP3 · 320 kbps${selectedSizeStr ? ` · ${selectedSizeStr}` : ''}`;
+      } else {
+        el.dlAudioSummaryText.textContent = `M4A · Оригинал AAC${selectedSizeStr ? ` · ${selectedSizeStr}` : ''}`;
+      }
+    }
+
+    // Subtitle embedding availability
+    const canEmbedSubs = Boolean(
+      isVideo &&
+        hasValidTarget &&
+        activeVideo &&
+        activeVideo.videoId === target.videoId &&
+        activeVideoState &&
+        Array.isArray(activeVideoState.segments) &&
+        activeVideoState.segments.length > 0
+    );
+    el.dlEmbedSubsToggle.disabled = !canEmbedSubs;
+    el.dlEmbedSubsWrap.classList.toggle('is-disabled', !canEmbedSubs);
+    if (!canEmbedSubs) {
+      el.dlEmbedSubsToggle.checked = false;
+      el.dlEmbedSubsTag.textContent = 'нет субтитров';
+      el.dlEmbedSubsTag.className = 'dl-subs-tag muted';
+    } else {
+      const count = activeVideoState.segments.length;
+      el.dlEmbedSubsTag.textContent = `${count} строк готовы`;
+      el.dlEmbedSubsTag.className = 'dl-subs-tag';
+    }
+
+    // Duration badge
+    const durStr = dlVideoInfo && dlVideoInfo.durationSec ? formatDurationBadge(dlVideoInfo.durationSec) : '';
+    el.dlDurationBadge.hidden = !durStr;
+    el.dlDurationBadge.textContent = durStr;
+
+    // Primary button label & state
+    const isRunning = Boolean(dlActiveJob && dlActiveJob.status === 'running');
+    el.dlStartBtn.disabled = !dlServerOnline || !hasValidTarget || isRunning;
+    if (isRunning) {
+      el.dlStartBtnText.textContent = 'Идёт загрузка...';
+    } else if (!hasValidTarget) {
+      el.dlStartBtnText.textContent = 'Вставьте ссылку или откройте YouTube';
+    } else if (dlMode === 'audio_mp3') {
+      el.dlStartBtnText.textContent = `Скачать MP3${selectedSizeStr ? ` (${selectedSizeStr})` : ''}`;
+    } else if (dlMode === 'audio_m4a') {
+      el.dlStartBtnText.textContent = `Скачать M4A${selectedSizeStr ? ` (${selectedSizeStr})` : ''}`;
+    } else {
+      const qVal = el.dlQualitySelect.value || dlSelectedQuality;
+      const qText = qVal === 'best' ? 'Макс.' : `${qVal}p`;
+      el.dlStartBtnText.textContent = `Скачать MP4 · ${qText}${selectedSizeStr ? ` (${selectedSizeStr})` : ''}`;
+    }
+  }
+
+  function renderDownloadJob(job, anyRunning) {
+    dlActiveJob = job || null;
+    if (el.dlTabLiveDot) {
+      el.dlTabLiveDot.hidden = !(anyRunning || (job && job.status === 'running'));
+    }
+    if (!job) {
+      el.dlJobCard.hidden = true;
+      updateDownloadControlsUi();
+      return;
+    }
+
+    el.dlJobCard.hidden = false;
+    el.dlJobCard.classList.remove('is-done', 'is-error');
+
+    const stageLabels = {
+      preparing: 'Подготовка потоков...',
+      downloading_video: 'Загрузка видео...',
+      downloading_audio: 'Загрузка аудио...',
+      merging: 'Склейка видео и аудио (ffmpeg)...',
+      converting: 'Конвертация аудио (ffmpeg)...',
+      embedding_subs: 'Вшивание русских субтитров...',
+      cancelling: 'Отмена загрузки...',
+      completed: job.subsEmbedded ? '✓ Сохранено в «Загрузки» (+субтитры)' : '✓ Сохранено в «Загрузки»',
+      cancelled: 'Загрузка отменена',
+      failed: 'Ошибка загрузки'
+    };
+
+    if (job.status === 'running') {
+      el.dlJobStage.textContent = stageLabels[job.stage] || 'Загрузка...';
+      const pct = Math.max(2, Math.min(99, Math.round(job.progress || 0)));
+      el.dlJobPct.textContent = `${pct}%`;
+      el.dlJobBarWrap.hidden = false;
+      el.dlJobBarFill.style.width = `${pct}%`;
+      el.dlCancelBtn.hidden = job.stage === 'cancelling';
+      el.dlJobActions.hidden = true;
+
+      const parts = [];
+      if (job.downloadedBytes > 0 && job.totalBytes > 0) {
+        parts.push(`${formatBytesRu(job.downloadedBytes)} / ${formatBytesRu(job.totalBytes)}`);
+      } else if (job.downloadedBytes > 0) {
+        parts.push(formatBytesRu(job.downloadedBytes));
+      }
+      if (job.speedBytes > 0) {
+        parts.push(`${formatBytesRu(job.speedBytes)}/с`);
+      }
+      if (typeof job.etaSec === 'number' && job.etaSec > 0 && job.etaSec < 36000) {
+        parts.push(`~${job.etaSec}с`);
+      }
+      el.dlJobDetail.textContent = parts.length > 0 ? parts.join(' · ') : job.title || 'Подключение к YouTube...';
+    } else if (job.status === 'completed') {
+      el.dlJobCard.classList.add('is-done');
+      el.dlJobStage.textContent = stageLabels.completed;
+      el.dlJobPct.textContent = formatBytesRu(job.fileSize);
+      el.dlJobBarWrap.hidden = true;
+      el.dlCancelBtn.hidden = true;
+      el.dlJobActions.hidden = false;
+      el.dlShowFolderBtn.disabled = typeof job.chromeDownloadId !== 'number';
+      el.dlJobDetail.textContent = job.error ? job.error : job.filename || job.title || 'Файл готов';
+    } else {
+      el.dlJobCard.classList.add('is-error');
+      el.dlJobStage.textContent = stageLabels[job.status] || 'Ошибка загрузки';
+      el.dlJobPct.textContent = '';
+      el.dlJobBarWrap.hidden = true;
+      el.dlCancelBtn.hidden = true;
+      el.dlJobActions.hidden = true;
+      el.dlJobDetail.textContent = job.error || 'Не удалось скачать видео';
+    }
+
+    updateDownloadControlsUi();
+  }
+
+  async function refreshDownloadState() {
+    try {
+      const target = getDownloadTarget();
+      const res = await sendMessage({
+        type: 'GET_DOWNLOAD_STATE',
+        jobId: dlTrackedJobId || undefined,
+        videoId: (target && target.videoId) || (activeVideo && activeVideo.videoId) || undefined
+      });
+      if (res && res.ok) {
+        if (res.job && res.job.status === 'running') {
+          dlTrackedJobId = res.job.jobId;
+        }
+        renderDownloadJob(res.job, res.anyRunning);
+      }
+    } catch (_) {}
+  }
+
+  async function loadVideoDownloadInfo(force) {
+    const target = getDownloadTarget();
+    if (!target || !target.videoId) {
+      dlVideoInfo = null;
+      dlInfoLoadedForUrl = '';
+      renderDownloadQualityOptions();
+      updateDownloadControlsUi();
+      return;
+    }
+    if (!dlServerOnline) {
+      updateDownloadControlsUi();
+      return;
+    }
+    const cacheKey = target.videoId;
+    if (!force && dlInfoLoadedForUrl === cacheKey && dlVideoInfo) {
+      updateDownloadControlsUi();
+      return;
+    }
+    dlInfoLoading = true;
+    updateDownloadControlsUi();
+    try {
+      const res = await sendMessage({
+        type: 'GET_VIDEO_DOWNLOAD_INFO',
+        videoId: target.videoId,
+        url: target.url
+      });
+      if (res && res.ok && res.info) {
+        dlVideoInfo = res.info;
+        dlInfoLoadedForUrl = cacheKey;
+        renderDownloadQualityOptions();
+      }
+    } catch (_) {
+      // keep default quality presets
+    } finally {
+      dlInfoLoading = false;
+      updateDownloadControlsUi();
     }
   }
 
@@ -330,6 +666,8 @@
       if (!tab) {
         activeVideo = null;
         renderVideoState(null);
+        updateDownloadControlsUi();
+        await refreshDownloadState();
         return;
       }
       activeTabId = tab.id;
@@ -352,6 +690,8 @@
       if (!vid) {
         activeVideo = null;
         renderVideoState(null);
+        updateDownloadControlsUi();
+        await refreshDownloadState();
         return;
       }
 
@@ -364,8 +704,20 @@
 
       const stRes = await sendMessage({ type: 'GET_VIDEO_STATE', videoId: vid });
       renderVideoState(stRes && stRes.ok ? stRes.state : null);
+
+      if (!dlUrlManuallyEdited && el.dlUrlInput) {
+        const canonical = `https://www.youtube.com/watch?v=${vid}`;
+        if (el.dlUrlInput.value !== canonical) {
+          el.dlUrlInput.value = canonical;
+          dlVideoInfo = null;
+          dlInfoLoadedForUrl = '';
+        }
+      }
+      updateDownloadControlsUi();
+      await refreshDownloadState();
     } catch (_) {
       renderVideoState(null);
+      await refreshDownloadState();
     }
   }
 
@@ -378,10 +730,13 @@
     });
     const h = res && res.health;
     if (!h || !h.online) {
+      dlServerOnline = false;
       el.whisperHealthStatus.className = 'whisper-status offline';
       el.whisperHealthText.textContent = 'Оффлайн · запустите server/start_server.bat';
+      updateDownloadControlsUi();
       return;
     }
+    dlServerOnline = true;
     el.whisperHealthStatus.className = 'whisper-status online';
     if (!h.whisperAvailable) {
       el.whisperHealthText.textContent = 'Сервер активен, но faster-whisper не установлен';
@@ -390,6 +745,7 @@
       const loaded = h.loadedModel ? ` · ${h.loadedModel}` : '';
       el.whisperHealthText.textContent = `Онлайн · ${gpuInfo}${loaded}`;
     }
+    updateDownloadControlsUi();
   }
 
   function showKeyHint(cls, text) {
@@ -407,6 +763,10 @@
         const target = document.getElementById(`tab-${btn.dataset.tab}`);
         if (target) target.classList.add('active');
         if (btn.dataset.tab === 'whisper') checkWhisperStatus();
+        if (btn.dataset.tab === 'download') {
+          checkWhisperStatus().then(() => loadVideoDownloadInfo(false));
+          refreshDownloadState();
+        }
       });
     }
 
@@ -644,6 +1004,99 @@
     });
 
     el.checkWhisperBtn.addEventListener('click', checkWhisperStatus);
+
+    // YouTube Video Downloader events
+    for (const btn of el.dlModeButtons) {
+      btn.addEventListener('click', () => {
+        dlMode = btn.dataset.dlMode || 'video';
+        updateDownloadControlsUi();
+      });
+    }
+
+    el.dlQualitySelect.addEventListener('change', () => {
+      dlSelectedQuality = el.dlQualitySelect.value || '1080';
+      updateDownloadControlsUi();
+    });
+
+    el.dlUrlInput.addEventListener('input', () => {
+      dlUrlManuallyEdited = true;
+      dlVideoInfo = null;
+      dlInfoLoadedForUrl = '';
+      updateDownloadControlsUi();
+      if (dlUrlDebounce) clearTimeout(dlUrlDebounce);
+      dlUrlDebounce = setTimeout(() => {
+        loadVideoDownloadInfo(false);
+      }, 450);
+    });
+
+    el.dlRefreshInfoBtn.addEventListener('click', () => {
+      checkWhisperStatus().then(() => loadVideoDownloadInfo(true));
+    });
+
+    el.dlRetryHealthBtn.addEventListener('click', () => {
+      checkWhisperStatus().then(() => loadVideoDownloadInfo(false));
+    });
+
+    el.dlStartBtn.addEventListener('click', async () => {
+      const target = getDownloadTarget();
+      if (!target || !target.videoId) return;
+      el.dlStartBtn.disabled = true;
+      el.dlStartBtnText.textContent = 'Запуск...';
+      try {
+        const res = await sendMessage({
+          type: 'START_VIDEO_DOWNLOAD',
+          videoId: target.videoId,
+          url: target.url,
+          title: target.title,
+          mode: dlMode,
+          quality: el.dlQualitySelect.value || dlSelectedQuality || '1080',
+          embedSubs: Boolean(el.dlEmbedSubsToggle.checked && !el.dlEmbedSubsToggle.disabled),
+          subsMode: currentSettings && currentSettings.displayMode === 'ru' ? 'ru' : 'dual'
+        });
+        if (res && res.ok && res.job) {
+          dlTrackedJobId = res.job.jobId;
+          renderDownloadJob(res.job, true);
+        } else {
+          renderDownloadJob(
+            {
+              status: 'failed',
+              stage: 'failed',
+              error: (res && res.error) || 'Не удалось запустить загрузку'
+            },
+            false
+          );
+        }
+      } catch (err) {
+        renderDownloadJob(
+          {
+            status: 'failed',
+            stage: 'failed',
+            error: err && err.message ? err.message : String(err)
+          },
+          false
+        );
+      }
+    });
+
+    el.dlCancelBtn.addEventListener('click', async () => {
+      if (!dlActiveJob || !dlActiveJob.jobId) return;
+      el.dlCancelBtn.hidden = true;
+      await sendMessage({ type: 'CANCEL_VIDEO_DOWNLOAD', jobId: dlActiveJob.jobId });
+      await refreshDownloadState();
+    });
+
+    el.dlShowFolderBtn.addEventListener('click', async () => {
+      if (!dlActiveJob || typeof dlActiveJob.chromeDownloadId !== 'number') return;
+      await sendMessage({ type: 'SHOW_DOWNLOADED_FILE', downloadId: dlActiveJob.chromeDownloadId });
+    });
+
+    el.dlSaveAgainBtn.addEventListener('click', async () => {
+      if (!dlActiveJob || !dlActiveJob.jobId) return;
+      const res = await sendMessage({ type: 'RETRY_SAVE_DOWNLOAD', jobId: dlActiveJob.jobId });
+      if (res && res.ok && res.job) {
+        renderDownloadJob(res.job, false);
+      }
+    });
   }
 
   async function init() {
@@ -652,6 +1105,7 @@
       applySettingsToUi(res.settings);
     }
     wireEvents();
+    renderDownloadQualityOptions();
     await refreshActiveTabAndState();
     checkWhisperStatus();
 

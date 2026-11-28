@@ -50,6 +50,226 @@ const DEFAULT_SETTINGS = {
 const sessions = new Map();
 let globalJobSeq = 0;
 
+// Active & recent YouTube video/audio download jobs
+const downloadByJobId = new Map();
+const downloadByVideoId = new Map();
+let latestDownloadJobId = null;
+
+function sanitizeChromeDownloadFilename(name, fallbackExt) {
+  const cleaned = String(name || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+    .slice(0, 120);
+  if (cleaned && /\.[a-z0-9]{2,5}$/i.test(cleaned)) return cleaned;
+  const ext = String(fallbackExt || 'mp4').replace(/[^a-z0-9]/gi, '') || 'mp4';
+  return `${cleaned || 'youtube_video'}.${ext}`;
+}
+
+async function fetchVideoDownloadInfo(serverUrl, { videoId, url }) {
+  const base = String(serverUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 22000);
+  try {
+    const res = await fetch(`${base}/api/video-info`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ videoId: videoId || '', url: url || '' }),
+      signal: ctrl.signal
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Сервер вернул ошибку ${res.status}`);
+    }
+    return data;
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Превышено время ожидания получения форматов видео');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function triggerChromeDownload(serverUrl, job) {
+  const base = String(serverUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+  const fileUrl = `${base}/api/downloads/${encodeURIComponent(job.jobId)}/file`;
+  const safeFilename = sanitizeChromeDownloadFilename(job.filename, job.ext);
+  try {
+    const dlId = await chrome.downloads.download({
+      url: fileUrl,
+      filename: safeFilename,
+      saveAs: false
+    });
+    job.chromeDownloadId = dlId;
+    job.savedToChrome = true;
+    return dlId;
+  } catch (_) {
+    // Fallback without explicit filename so Chrome uses server's RFC 5987 Content-Disposition
+    const dlId = await chrome.downloads.download({
+      url: fileUrl,
+      saveAs: false
+    });
+    job.chromeDownloadId = dlId;
+    job.savedToChrome = true;
+    return dlId;
+  }
+}
+
+function serializeDownloadJob(job) {
+  if (!job) return null;
+  return {
+    jobId: job.jobId,
+    videoId: job.videoId,
+    url: job.url,
+    mode: job.mode,
+    quality: job.quality,
+    embedSubs: Boolean(job.embedSubs),
+    subsEmbedded: Boolean(job.subsEmbedded),
+    status: job.status,
+    stage: job.stage,
+    progress: job.progress || 0,
+    downloadedBytes: job.downloadedBytes || 0,
+    totalBytes: job.totalBytes || 0,
+    speedBytes: job.speedBytes || 0,
+    etaSec: job.etaSec ?? null,
+    title: job.title || '',
+    filename: job.filename || '',
+    fileSize: job.fileSize || 0,
+    ext: job.ext || '',
+    chromeDownloadId: job.chromeDownloadId ?? null,
+    savedToChrome: Boolean(job.savedToChrome),
+    error: job.error || ''
+  };
+}
+
+function startDownloadPolling(serverUrl, job) {
+  const base = String(serverUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+  const swKeepAlive = setInterval(() => {
+    chrome.runtime.getPlatformInfo(() => {});
+  }, 20000);
+
+  (async () => {
+    try {
+      while (true) {
+        await new Promise((r) => setTimeout(r, 650));
+        const res = await fetch(`${base}/api/downloads/${encodeURIComponent(job.jobId)}`);
+        if (!res.ok) {
+          throw new Error(`Ошибка проверки статуса загрузки (${res.status})`);
+        }
+        const data = await res.json();
+        Object.assign(job, {
+          status: data.status || job.status,
+          stage: data.stage || job.stage,
+          progress: typeof data.progress === 'number' ? data.progress : job.progress,
+          downloadedBytes: data.downloadedBytes || 0,
+          totalBytes: data.totalBytes || 0,
+          speedBytes: data.speedBytes || 0,
+          etaSec: data.etaSec ?? null,
+          title: data.title || job.title,
+          filename: data.filename || job.filename,
+          fileSize: data.fileSize || job.fileSize,
+          ext: data.ext || job.ext,
+          subsEmbedded: Boolean(data.subsEmbedded),
+          error: data.error || ''
+        });
+
+        if (job.status === 'completed') {
+          if (!job.savedToChrome) {
+            try {
+              await triggerChromeDownload(base, job);
+            } catch (dlErr) {
+              job.error = `Файл готов на сервере, но Chrome не смог его сохранить: ${dlErr.message || dlErr}`;
+            }
+          }
+          break;
+        }
+        if (job.status === 'failed' || job.status === 'cancelled') {
+          break;
+        }
+      }
+    } catch (err) {
+      if (job.status === 'running') {
+        job.status = 'failed';
+        job.stage = 'failed';
+        job.error = err && err.message ? err.message : String(err);
+      }
+    } finally {
+      clearInterval(swKeepAlive);
+    }
+  })();
+}
+
+async function startVideoDownload(msg) {
+  const settings = await getSettings();
+  const base = String(settings.whisperServerUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+  const mode = msg.mode || 'video';
+  const quality = msg.quality || '1080';
+  let subtitleSrt = '';
+  let embedSubs = Boolean(msg.embedSubs) && mode === 'video';
+
+  if (embedSubs && msg.videoId) {
+    const session = sessions.get(msg.videoId);
+    if (session && Array.isArray(session.segments) && session.segments.length > 0) {
+      subtitleSrt = buildSrt(session.segments, msg.subsMode || (settings.displayMode === 'ru' ? 'ru' : 'dual'));
+    } else {
+      embedSubs = false;
+    }
+  }
+
+  const res = await fetch(`${base}/api/download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      videoId: msg.videoId || '',
+      url: msg.url || '',
+      title: msg.title || '',
+      mode,
+      quality,
+      embedSubs,
+      subtitleSrt
+    })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.jobId) {
+    throw new Error(data.error || `Не удалось запустить загрузку (${res.status})`);
+  }
+
+  const resolvedVideoId = data.videoId || msg.videoId || '';
+  const job = {
+    jobId: data.jobId,
+    videoId: resolvedVideoId,
+    url: msg.url || (resolvedVideoId ? `https://www.youtube.com/watch?v=${resolvedVideoId}` : ''),
+    mode,
+    quality,
+    embedSubs: embedSubs && Boolean(subtitleSrt),
+    subsEmbedded: false,
+    status: 'running',
+    stage: 'preparing',
+    progress: 2,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    speedBytes: 0,
+    etaSec: null,
+    title: msg.title || '',
+    filename: '',
+    fileSize: 0,
+    ext: '',
+    chromeDownloadId: null,
+    savedToChrome: false,
+    error: ''
+  };
+
+  downloadByJobId.set(job.jobId, job);
+  if (resolvedVideoId) {
+    downloadByVideoId.set(resolvedVideoId, job);
+  }
+  latestDownloadJobId = job.jobId;
+  startDownloadPolling(base, job);
+  return serializeDownloadJob(job);
+}
+
 async function getSettings() {
   const stored = await chrome.storage.local.get(SETTINGS_KEY);
   return Object.assign({}, DEFAULT_SETTINGS, stored[SETTINGS_KEY] || {});
@@ -1027,6 +1247,65 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const srt = buildSrt(session.segments, msg.mode || 'dual');
         return { ok: true, srt, title: session.title || msg.videoId };
+      }
+
+      case 'GET_VIDEO_DOWNLOAD_INFO': {
+        const settings = await getSettings();
+        const info = await fetchVideoDownloadInfo(settings.whisperServerUrl, {
+          videoId: msg.videoId,
+          url: msg.url
+        });
+        return { ok: true, info };
+      }
+
+      case 'START_VIDEO_DOWNLOAD': {
+        const job = await startVideoDownload(msg);
+        return { ok: true, job };
+      }
+
+      case 'GET_DOWNLOAD_STATE': {
+        let job = null;
+        if (msg.jobId && downloadByJobId.has(msg.jobId)) {
+          job = downloadByJobId.get(msg.jobId);
+        } else if (msg.videoId && downloadByVideoId.has(msg.videoId)) {
+          job = downloadByVideoId.get(msg.videoId);
+        } else if (latestDownloadJobId && downloadByJobId.has(latestDownloadJobId)) {
+          job = downloadByJobId.get(latestDownloadJobId);
+        }
+        let anyRunning = false;
+        for (const item of downloadByJobId.values()) {
+          if (item.status === 'running') {
+            anyRunning = true;
+            if (!job) job = item;
+          }
+        }
+        return { ok: true, job: serializeDownloadJob(job), anyRunning };
+      }
+
+      case 'CANCEL_VIDEO_DOWNLOAD': {
+        const job = msg.jobId ? downloadByJobId.get(msg.jobId) : null;
+        if (!job) return { ok: false, error: 'Загрузка не найдена' };
+        const settings = await getSettings();
+        const base = String(settings.whisperServerUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+        await fetch(`${base}/api/downloads/${encodeURIComponent(job.jobId)}/cancel`, { method: 'POST' }).catch(() => {});
+        job.stage = 'cancelling';
+        return { ok: true, job: serializeDownloadJob(job) };
+      }
+
+      case 'RETRY_SAVE_DOWNLOAD': {
+        const job = msg.jobId ? downloadByJobId.get(msg.jobId) : null;
+        if (!job || job.status !== 'completed') return { ok: false, error: 'Файл не готов' };
+        const settings = await getSettings();
+        await triggerChromeDownload(settings.whisperServerUrl, job);
+        return { ok: true, job: serializeDownloadJob(job) };
+      }
+
+      case 'SHOW_DOWNLOADED_FILE': {
+        if (typeof msg.downloadId === 'number') {
+          chrome.downloads.show(msg.downloadId);
+          return { ok: true };
+        }
+        return { ok: false, error: 'Файл ещё не сохранён в Chrome' };
       }
 
       default:

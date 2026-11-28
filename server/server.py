@@ -20,6 +20,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from aiohttp import ClientSession, ClientTimeout, web
 
+from downloader import (
+    ALLOWED_DOWNLOAD_MODES,
+    ALLOWED_VIDEO_QUALITIES,
+    DownloadCancelledError,
+    build_content_disposition,
+    cleanup_old_downloads,
+    detect_js_runtimes,
+    normalize_youtube_url,
+    run_download_job_sync,
+    summarize_video_formats,
+)
 from music_pipeline import (
     align_lrc_with_whisper_words,
     build_lyrics_prompt_hint,
@@ -33,8 +44,10 @@ from music_pipeline import (
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "cache"
 TMP_DIR = BASE_DIR / "tmp"
+DOWNLOADS_DIR = BASE_DIR / "downloads"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR.mkdir(parents=True, exist_ok=True)
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 HOST = os.environ.get("YT_RU_HOST", "127.0.0.1")
 PORT = int(os.environ.get("YT_RU_PORT", "8765"))
@@ -406,6 +419,7 @@ async def handle_health(_request: web.Request) -> web.Response:
             "whisperAvailable": WHISPER_AVAILABLE,
             "ytdlpAvailable": yt_dlp is not None,
             "ffmpegAvailable": bool(FFMPEG_PATH),
+            "downloadAvailable": yt_dlp is not None,
             "device": whisper_mgr.device,
             "gpuName": whisper_mgr.gpu_name,
             "computeType": whisper_mgr.compute_type,
@@ -930,6 +944,270 @@ async def handle_job_status(request: web.Request) -> web.Response:
         return web.json_response(dict(job))
 
 
+download_jobs_lock = threading.Lock()
+download_jobs: Dict[str, Dict[str, Any]] = {}
+download_cancel_events: Dict[str, threading.Event] = {}
+video_info_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _public_download_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: v for k, v in job.items() if k != "filePath"}
+    if job.get("status") == "completed" and job.get("filePath"):
+        out["downloadUrl"] = f"/api/downloads/{job['jobId']}/file"
+    return out
+
+
+async def handle_video_info(request: web.Request) -> web.Response:
+    if yt_dlp is None:
+        return web.json_response({"error": "yt-dlp не установлен."}, status=503)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    raw_url = str(body.get("url") or "").strip()
+    raw_vid = str(body.get("videoId") or "").strip()
+    video_id, canonical_url = normalize_youtube_url(raw_url, raw_vid)
+    if not video_id or not canonical_url:
+        return web.json_response({"error": "Некорректная ссылка YouTube"}, status=400)
+
+    now = time.time()
+    cached = video_info_cache.get(video_id)
+    if cached and (now - cached[0]) < 600:
+        return web.json_response({"ok": True, "cached": True, **cached[1]})
+
+    def _extract() -> Dict[str, Any]:
+        ydl_opts: Dict[str, Any] = {
+            "skip_download": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 20,
+        }
+        js_rt = detect_js_runtimes()
+        if js_rt:
+            ydl_opts["js_runtimes"] = js_rt
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(canonical_url, download=False) or {}
+        return summarize_video_formats(info)
+
+    try:
+        summary = await asyncio.to_thread(_extract)
+        video_info_cache[video_id] = (time.time(), summary)
+        return web.json_response({"ok": True, **summary})
+    except Exception as exc:
+        log.warning("video-info failed for %s: %s", video_id, exc)
+        return web.json_response({"error": f"Не удалось получить форматы видео: {exc}"}, status=502)
+
+
+def _run_download_worker(
+    job_id: str,
+    url: str,
+    mode: str,
+    quality: str,
+    embed_subs: bool,
+    subtitle_srt: str,
+    hint_title: str,
+    cancel_event: threading.Event,
+) -> None:
+    def on_update(patch: Dict[str, Any]) -> None:
+        with download_jobs_lock:
+            if job_id in download_jobs:
+                download_jobs[job_id].update(patch)
+
+    try:
+        log.info("[%s] Starting download (%s, quality=%s, subs=%s) for %s", job_id[:8], mode, quality, embed_subs, url)
+        result = run_download_job_sync(
+            yt_dlp_module=yt_dlp,
+            downloads_dir=DOWNLOADS_DIR,
+            ffmpeg_path=FFMPEG_PATH,
+            job_id=job_id,
+            url=url,
+            mode=mode,
+            quality=quality,
+            embed_subs=embed_subs,
+            subtitle_srt=subtitle_srt,
+            hint_title=hint_title,
+            cancel_event=cancel_event,
+            on_update=on_update,
+        )
+        with download_jobs_lock:
+            if job_id in download_jobs:
+                download_jobs[job_id].update(
+                    {
+                        "status": "completed",
+                        "stage": "completed",
+                        "progress": 100,
+                        "speedBytes": 0,
+                        "etaSec": 0,
+                        "title": result["title"] or download_jobs[job_id].get("title") or "",
+                        "filePath": result["filePath"],
+                        "filename": result["filename"],
+                        "fileSize": result["fileSize"],
+                        "ext": result["ext"],
+                        "subsEmbedded": result["subsEmbedded"],
+                        "finishedAt": int(time.time()),
+                    }
+                )
+        log.info(
+            "[%s] Download ready: %s (%.1f MB, subs=%s)",
+            job_id[:8],
+            result["filename"],
+            result["fileSize"] / (1024 * 1024),
+            result["subsEmbedded"],
+        )
+    except DownloadCancelledError:
+        log.info("[%s] Download cancelled by user", job_id[:8])
+        with download_jobs_lock:
+            if job_id in download_jobs:
+                download_jobs[job_id]["status"] = "cancelled"
+                download_jobs[job_id]["stage"] = "cancelled"
+                download_jobs[job_id]["error"] = "Загрузка отменена"
+        for leftover in DOWNLOADS_DIR.glob(f"{job_id}*"):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+    except Exception as exc:
+        log.exception("[%s] Download job failed", job_id[:8])
+        with download_jobs_lock:
+            if job_id in download_jobs:
+                download_jobs[job_id]["status"] = "failed"
+                download_jobs[job_id]["stage"] = "failed"
+                download_jobs[job_id]["error"] = str(exc)
+        for leftover in DOWNLOADS_DIR.glob(f"{job_id}*"):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+    finally:
+        with download_jobs_lock:
+            download_cancel_events.pop(job_id, None)
+
+
+async def handle_start_download(request: web.Request) -> web.Response:
+    if yt_dlp is None:
+        return web.json_response({"error": "yt-dlp не установлен."}, status=503)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    raw_url = str(body.get("url") or "").strip()
+    raw_vid = str(body.get("videoId") or "").strip()
+    video_id, canonical_url = normalize_youtube_url(raw_url, raw_vid)
+    if not video_id or not canonical_url:
+        return web.json_response({"error": "Некорректная ссылка YouTube"}, status=400)
+
+    mode = str(body.get("mode") or "video").strip()
+    if mode not in ALLOWED_DOWNLOAD_MODES:
+        mode = "video"
+    quality = str(body.get("quality") or "1080").strip()
+    if quality not in ALLOWED_VIDEO_QUALITIES:
+        quality = "1080"
+
+    embed_subs = bool(body.get("embedSubs", False)) and mode == "video"
+    subtitle_srt = str(body.get("subtitleSrt") or "") if embed_subs else ""
+    hint_title = str(body.get("title") or "").strip()
+
+    with download_jobs_lock:
+        active_prefixes = {
+            jid
+            for jid, j in download_jobs.items()
+            if j.get("status") == "running" or (time.time() - j.get("createdAt", 0)) < 1800
+        }
+    cleanup_old_downloads(DOWNLOADS_DIR, max_age_sec=1800, keep_prefixes=active_prefixes)
+
+    job_id = uuid.uuid4().hex
+    cancel_event = threading.Event()
+    with download_jobs_lock:
+        download_cancel_events[job_id] = cancel_event
+        download_jobs[job_id] = {
+            "jobId": job_id,
+            "videoId": video_id,
+            "url": canonical_url,
+            "mode": mode,
+            "quality": quality,
+            "embedSubs": embed_subs and bool(subtitle_srt.strip()),
+            "subsEmbedded": False,
+            "status": "running",
+            "stage": "preparing",
+            "progress": 1,
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "speedBytes": 0,
+            "etaSec": None,
+            "title": hint_title,
+            "filename": "",
+            "fileSize": 0,
+            "ext": "",
+            "error": "",
+            "createdAt": int(time.time()),
+        }
+
+    asyncio.create_task(
+        asyncio.to_thread(
+            _run_download_worker,
+            job_id,
+            canonical_url,
+            mode,
+            quality,
+            embed_subs,
+            subtitle_srt,
+            hint_title,
+            cancel_event,
+        )
+    )
+    return web.json_response({"ok": True, "jobId": job_id, "videoId": video_id})
+
+
+async def handle_download_status(request: web.Request) -> web.Response:
+    job_id = request.match_info["job_id"]
+    with download_jobs_lock:
+        job = download_jobs.get(job_id)
+        if not job:
+            return web.json_response({"error": "Download job not found"}, status=404)
+        return web.json_response(_public_download_job(job))
+
+
+async def handle_cancel_download(request: web.Request) -> web.Response:
+    job_id = request.match_info["job_id"]
+    with download_jobs_lock:
+        job = download_jobs.get(job_id)
+        if not job:
+            return web.json_response({"error": "Download job not found"}, status=404)
+        ev = download_cancel_events.get(job_id)
+        if ev:
+            ev.set()
+        if job.get("status") == "running":
+            job["stage"] = "cancelling"
+    return web.json_response({"ok": True, "jobId": job_id})
+
+
+async def handle_download_file(request: web.Request) -> web.StreamResponse:
+    job_id = request.match_info["job_id"]
+    with download_jobs_lock:
+        job = download_jobs.get(job_id)
+        if not job or job.get("status") != "completed":
+            return web.json_response({"error": "Файл ещё не готов или задача не найдена"}, status=404)
+        file_path_str = job.get("filePath") or ""
+        filename = job.get("filename") or f"youtube_{job_id[:8]}.mp4"
+
+    fp = Path(file_path_str)
+    if not fp.is_file():
+        return web.json_response({"error": "Файл был очищен с диска. Повторите загрузку."}, status=404)
+
+    return web.FileResponse(
+        path=fp,
+        headers={
+            "Content-Disposition": build_content_disposition(filename),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 async def handle_clear_cache(_request: web.Request) -> web.Response:
     removed = 0
     for f in CACHE_DIR.glob("*.json"):
@@ -971,6 +1249,11 @@ def create_app() -> web.Application:
     app.router.add_post("/api/youtube-captions", handle_youtube_captions)
     app.router.add_post("/api/transcribe", handle_transcribe)
     app.router.add_get("/api/jobs/{job_id}", handle_job_status)
+    app.router.add_post("/api/video-info", handle_video_info)
+    app.router.add_post("/api/download", handle_start_download)
+    app.router.add_get("/api/downloads/{job_id}", handle_download_status)
+    app.router.add_post("/api/downloads/{job_id}/cancel", handle_cancel_download)
+    app.router.add_get("/api/downloads/{job_id}/file", handle_download_file)
     app.router.add_delete("/api/cache", handle_clear_cache)
     return app
 
