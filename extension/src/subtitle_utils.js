@@ -1170,19 +1170,29 @@
       const { tsSec, lyric } = entries[i];
       if (!lyric || tsSec < -0.5) continue;
       const startSec = Math.max(0, tsSec);
-      let nextSec = null;
+      let nextLyricSec = null;
+      let nextBlankSec = null;
       for (let j = i + 1; j < entries.length; j += 1) {
         const cand = Math.max(0, entries[j].tsSec);
-        if (cand > startSec + 0.15) {
-          nextSec = cand;
+        if (cand <= startSec + 0.15) continue;
+        if (entries[j].lyric) {
+          nextLyricSec = cand;
           break;
+        }
+        if (nextBlankSec === null) {
+          nextBlankSec = cand;
         }
       }
 
-      const naturalDur = Math.max(1.4, Math.min(5.2, lyric.length * 0.08 + 0.9));
+      const naturalDur = Math.max(2.2, Math.min(5.2, lyric.length * 0.085 + 1.0));
       let endSec = startSec + naturalDur;
-      if (nextSec !== null) {
-        endSec = Math.min(nextSec, Math.max(startSec + 0.35, nextSec - startSec <= 4.8 ? nextSec : endSec));
+      if (nextBlankSec !== null) {
+        endSec = Math.max(startSec + Math.min(2.6, naturalDur), Math.min(endSec, nextBlankSec));
+        if (nextLyricSec !== null) {
+          endSec = Math.min(endSec, nextLyricSec);
+        }
+      } else if (nextLyricSec !== null) {
+        endSec = Math.min(nextLyricSec, nextLyricSec - startSec <= 4.8 ? nextLyricSec : endSec);
       }
       if (maxDur > 0) {
         endSec = Math.min(maxDur, endSec);

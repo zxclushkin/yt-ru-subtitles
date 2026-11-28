@@ -575,3 +575,19 @@ test('selectBestLrclibCandidate and buildAlignedLrclibCues replace censored YouT
   assert.equal(dmAligned[2].text, 'I was real happy because I had a son');
   assert.equal(dmAligned[3].text, 'When I was young, me and my mama had beef');
 });
+
+test('parseLrcToCues preserves sung duration on premature empty LRC markers and respects real instrumental gaps', () => {
+  const lrc = [
+    '[00:24.16] We will, we will rock you',
+    '[00:27.32] ',
+    '[00:30.40] We will, we will rock you, alright',
+    '[00:31.50] '
+  ].join('\n');
+  const cues = utils.parseLrcToCues(lrc, 135, 5.3);
+  assert.equal(cues.length, 2);
+  assert.ok(Math.abs(cues[0].startMs - 29460) < 50);
+  // Real 3.16s gap before next chorus at 35.7s is preserved (does not stretch to 35.7s)
+  assert.ok(cues[0].endMs <= 32700);
+  // Premature 1.1s blank marker after final line does not chop it below 2.6s
+  assert.ok(cues[1].endMs - cues[1].startMs >= 2550);
+});

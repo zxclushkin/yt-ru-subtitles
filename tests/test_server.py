@@ -78,6 +78,8 @@ class TestServerHelpers(unittest.TestCase):
         self.assertTrue(server.is_whisper_hallucination(mk(" We'll be right back.")))
         self.assertTrue(server.is_whisper_hallucination(mk("Outro music")))
         self.assertTrue(server.is_whisper_hallucination(mk("Weak in a", no_speech=0.9, logprob=-1.2)))
+        self.assertTrue(server.is_whisper_hallucination(mk("BADDY", no_speech=0.4, logprob=-0.95)))
+        self.assertTrue(server.is_whisper_hallucination(mk("Hey", no_speech=0.72, logprob=-0.4)))
         self.assertFalse(server.is_whisper_hallucination(mk("Bitch, be humble, sit down")))
         self.assertFalse(server.is_whisper_hallucination(mk("Thank you for the opportunity, man")))
 
@@ -135,6 +137,35 @@ class TestServerHelpers(unittest.TestCase):
         shifted = music_pipeline.parse_lrc_lines(sample_lrc, total_duration_sec=184.0, offset_sec=offset)
         self.assertEqual(len(shifted), 3)
         self.assertAlmostEqual(shifted[0]["start"], 14.5, delta=0.8)
+
+    def test_parse_lrc_lines_blank_markers_and_trim_colliding_intro(self):
+        # Empty LRC timestamp markers (e.g. We Will Rock You [01:31.14]) must not chop sung line < 2.6s,
+        # while still respecting real instrumental gaps before the next lyric.
+        lrc = (
+            "[00:24.16] We will, we will rock you\n"
+            "[00:27.32] \n"
+            "[00:30.40] We will, we will rock you\n"
+            "[00:31.50] \n"
+        )
+        segs = music_pipeline.parse_lrc_lines(lrc, total_duration_sec=135.0, offset_sec=5.3)
+        self.assertEqual(len(segs), 2)
+        self.assertAlmostEqual(segs[0]["start"], 29.46, delta=0.05)
+        self.assertAlmostEqual(segs[0]["end"], 32.62, delta=0.1)
+        # Second line has blank marker only 1.1s later -> preserved for at least 2.6s
+        self.assertGreaterEqual(segs[1]["end"] - segs[1]["start"], 2.55)
+
+        # Album-only early ad-lib colliding with spoken MV intro gets trimmed
+        aligned_lrc = [
+            {"start": 6.29, "end": 9.0, "text": "You are appreciated"},
+            {"start": 12.15, "end": 14.24, "text": "When I was young, me and my mama had beef"},
+        ]
+        whisper_segs = [
+            {"start": 1.3, "end": 9.6, "text": "When I was pregnant in jail I thought I was gonna have a baby"},
+            {"start": 12.2, "end": 14.3, "text": "When I was young me and my mama had beef"},
+        ]
+        trimmed = music_pipeline.trim_colliding_lrc_intro(aligned_lrc, whisper_segs)
+        self.assertEqual(len(trimmed), 1)
+        self.assertEqual(trimmed[0]["text"], "When I was young, me and my mama had beef")
 
 
 class TestServerEndpoints(AioHTTPTestCase):

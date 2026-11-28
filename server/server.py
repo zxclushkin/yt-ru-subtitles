@@ -26,6 +26,7 @@ from music_pipeline import (
     is_likely_music_video,
     parse_lrc_lines,
     search_lrclib,
+    trim_colliding_lrc_intro,
     vocal_separator,
 )
 
@@ -41,7 +42,7 @@ PORT = int(os.environ.get("YT_RU_PORT", "8765"))
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,32}$")
 ALLOWED_MODELS = ("large-v3-turbo", "medium", "small", "base", "tiny")
 # Bump when transcription settings/output format change so stale caches are ignored
-TRANSCRIBE_CACHE_VERSION = 3
+TRANSCRIBE_CACHE_VERSION = 4
 
 
 def whisper_cache_path(video_id: str, model_name: str) -> Path:
@@ -306,8 +307,11 @@ def is_whisper_hallucination(seg: Any) -> bool:
         return True
     no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
     avg_logprob = float(getattr(seg, "avg_logprob", 0.0) or 0.0)
-    # Very short low-confidence fragments over pure music are almost always made up
-    return len(text.split()) <= 3 and no_speech > 0.75 and avg_logprob < -0.9
+    words = text.split()
+    # Very short low-confidence fragments over pure music/drums (e.g. "BADDY" on stomp-clap)
+    if len(words) <= 2 and (no_speech > 0.65 or avg_logprob < -0.85):
+        return True
+    return len(words) <= 3 and no_speech > 0.75 and avg_logprob < -0.9
 
 
 def build_initial_prompt(title: str) -> Optional[str]:
@@ -518,41 +522,9 @@ def run_whisper_job_sync(
                 jobs[job_id]["stage"] = "fetching_lyrics"
                 jobs[job_id]["progress"] = 8
             lrc_match = search_lrclib(title, channel_name, duration, info)
-            # Only return pure LRCLIB directly when not explicitly forced via the "Whisper" button
-            if (
-                not prefer_whisper_audio
-                and lrc_match
-                and lrc_match.get("kind") == "synced"
-                and lrc_match.get("durationDiff", 99.0) <= 2.4
-            ):
-                lrc_segs = parse_lrc_lines(lrc_match["syncedLyrics"], total_duration_sec=duration, offset_sec=0.0)
-                if len(lrc_segs) >= 5:
-                    log.info(
-                        "[%s] Matched exact-duration LRCLIB synced lyrics (%d lines) for '%s'",
-                        job_id[:8],
-                        len(lrc_segs),
-                        title,
-                    )
-                    cache_file = whisper_cache_path(video_id, model_name)
-                    cache_payload = {
-                        "videoId": video_id,
-                        "model": model_name,
-                        "source": "lrclib",
-                        "title": title,
-                        "durationSec": duration,
-                        "segments": lrc_segs,
-                        "createdAt": int(time.time()),
-                    }
-                    cache_file.write_text(json.dumps(cache_payload, ensure_ascii=False), encoding="utf-8")
-                    with jobs_lock:
-                        jobs[job_id]["source"] = "lrclib"
-                        jobs[job_id]["status"] = "completed"
-                        jobs[job_id]["stage"] = "completed"
-                        jobs[job_id]["progress"] = 100
-                        jobs[job_id]["segments"] = lrc_segs
-                    return
 
-        # 2. Download audio track
+        # 2. Download audio track (always verify LRCLIB timestamps against actual video audio
+        # so Official Music Video intros with shifted timing like We Will Rock You never drift!)
         with jobs_lock:
             jobs[job_id]["stage"] = "downloading"
             jobs[job_id]["progress"] = 10
@@ -644,9 +616,24 @@ def run_whisper_job_sync(
             jobs[job_id]["progress"] = transcribe_base_pct
 
         prompt_text = build_lyrics_prompt_hint(title, plain_hint) if is_music else build_initial_prompt(title)
-        log.info("[%s] Transcribing with Whisper '%s' on %s (music=%s)...", job_id[:8], model_name, whisper_mgr.device, is_music)
+        # Fast-path audio anchor alignment when synced LRCLIB lyrics exist:
+        # only transcribe the first ~95s on GPU (~1.5s on RTX 4060!) to measure exact MV intro offset.
+        anchor_pass_input = audio_input
+        fast_anchor_only = False
+        if has_synced_to_align and lrc_match and hasattr(audio_input, "shape") and len(audio_input) > 16000 * 95:
+            anchor_pass_input = audio_input[: 16000 * 95]
+            fast_anchor_only = True
+
+        log.info(
+            "[%s] Transcribing with Whisper '%s' on %s (music=%s, fast_lrc_anchor=%s)...",
+            job_id[:8],
+            model_name,
+            whisper_mgr.device,
+            is_music,
+            fast_anchor_only,
+        )
         segments_iter, trans_info = model.transcribe(
-            audio_input,
+            anchor_pass_input,
             language=language or "en",
             task="transcribe",
             vad_filter=not is_music,
@@ -662,7 +649,8 @@ def run_whisper_job_sync(
             hallucination_silence_threshold=2.0,
         )
 
-        total_dur = float(getattr(trans_info, "duration", 0) or duration or 1.0)
+        total_dur = float(duration or getattr(trans_info, "duration", 0) or 1.0)
+        progress_den = float(getattr(trans_info, "duration", 0) or total_dur or 1.0)
         collected: List[Dict[str, Any]] = []
         whisper_word_anchors: List[Tuple[float, str]] = []
         last_stream_push = time.time()
@@ -676,7 +664,7 @@ def run_whisper_job_sync(
                 pieces = split_whisper_segment(seg)
                 collected.extend(pieces)
 
-            pct = int(transcribe_base_pct + (99 - transcribe_base_pct) * min(1.0, float(getattr(seg, "end", 0)) / max(1.0, total_dur)))
+            pct = int(transcribe_base_pct + (99 - transcribe_base_pct) * min(1.0, float(getattr(seg, "end", 0)) / max(1.0, progress_den)))
             now = time.time()
             with jobs_lock:
                 jobs[job_id]["progress"] = pct
@@ -686,8 +674,8 @@ def run_whisper_job_sync(
                     jobs[job_id]["segments"] = list(collected)
                     last_stream_push = now
 
-        # 4. If music video had a different duration than LRCLIB synced lyrics (e.g. intro skit),
-        # align LRC timestamps to exact Whisper word anchors and keep spoken intro/outro skits!
+        # 4. Align LRCLIB synced lyrics directly to real video audio word anchors
+        lrc_applied = False
         if has_synced_to_align and lrc_match:
             offset_sec, anchor_hits = align_lrc_with_whisper_words(
                 lrc_match["syncedLyrics"], whisper_word_anchors, total_dur
@@ -696,20 +684,116 @@ def run_whisper_job_sync(
                 aligned_lrc = parse_lrc_lines(
                     lrc_match["syncedLyrics"], total_duration_sec=total_dur, offset_sec=offset_sec
                 )
+                aligned_lrc = trim_colliding_lrc_intro(aligned_lrc, collected)
                 if aligned_lrc:
                     first_lrc_start = aligned_lrc[0]["start"]
                     last_lrc_end = aligned_lrc[-1]["end"]
-                    intro_segs = [s for s in collected if s["end"] <= first_lrc_start - 0.6]
-                    outro_segs = [s for s in collected if s["start"] >= last_lrc_end + 1.5]
+                    intro_segs = [
+                        {
+                            "start": s["start"],
+                            "end": min(s["end"], round(first_lrc_start - 0.08, 3)),
+                            "text": s["text"],
+                        }
+                        for s in collected
+                        if s["start"] < first_lrc_start - 0.45 and min(s["end"], first_lrc_start - 0.08) > s["start"] + 0.25
+                    ]
+                    outro_segs = [] if fast_anchor_only else [s for s in collected if s["start"] >= last_lrc_end + 1.5]
                     collected = intro_segs + aligned_lrc + outro_segs
                     source_used = "lrclib"
+                    lrc_applied = True
                     log.info(
-                        "[%s] Aligned LRCLIB lyrics with offset %+0.2fs (%d anchors, +%d intro skit segs)",
+                        "[%s] Audio-aligned LRCLIB lyrics with offset %+0.2fs (%d anchors, +%d intro skit segs)",
                         job_id[:8],
                         offset_sec,
                         anchor_hits,
                         len(intro_segs),
                     )
+            elif lrc_match.get("durationDiff", 99.0) <= 2.4 and not whisper_word_anchors:
+                # Fallback if audio had very sparse lyrics but duration matches
+                fallback_lrc = parse_lrc_lines(lrc_match["syncedLyrics"], total_duration_sec=total_dur, offset_sec=0.0)
+                if fallback_lrc:
+                    collected = fallback_lrc
+                    source_used = "lrclib"
+                    lrc_applied = True
+
+        # If fast 95s anchor pass didn't match LRCLIB (e.g. different live version), transcribe full vocal-isolated track
+        if fast_anchor_only and not lrc_applied:
+            log.info("[%s] LRCLIB anchors did not align cleanly; running full vocal-isolated Whisper...", job_id[:8])
+            if FFMPEG_PATH:
+                try:
+                    with jobs_lock:
+                        jobs[job_id]["stage"] = "isolating_vocals"
+                        jobs[job_id]["progress"] = 35
+                    audio_input = vocal_separator.isolate_vocals_16k(audio_path, FFMPEG_PATH)
+                    source_used = "whisper_vocals"
+                except Exception:
+                    pass
+            with jobs_lock:
+                jobs[job_id]["stage"] = "transcribing"
+                jobs[job_id]["source"] = source_used
+            full_iter, _ = model.transcribe(
+                audio_input,
+                language=language or "en",
+                task="transcribe",
+                vad_filter=False,
+                word_timestamps=True,
+                beam_size=5,
+                condition_on_previous_text=False,
+                initial_prompt=prompt_text,
+                repetition_penalty=1.18,
+                no_repeat_ngram_size=4,
+                no_speech_threshold=0.9,
+                log_prob_threshold=-1.5,
+                hallucination_silence_threshold=2.0,
+            )
+            collected = []
+            full_word_anchors: List[Tuple[float, str]] = []
+            for seg in full_iter:
+                if not is_whisper_hallucination(seg):
+                    for w in getattr(seg, "words", None) or []:
+                        wt = (getattr(w, "word", "") or "").strip()
+                        if wt:
+                            full_word_anchors.append((float(getattr(w, "start", 0.0)), wt))
+                    collected.extend(split_whisper_segment(seg))
+                pct = int(45 + 54 * min(1.0, float(getattr(seg, "end", 0)) / max(1.0, total_dur)))
+                with jobs_lock:
+                    jobs[job_id]["progress"] = pct
+                    jobs[job_id]["processedSec"] = round(float(getattr(seg, "end", 0)), 1)
+                    if collected:
+                        jobs[job_id]["segments"] = list(collected)
+
+            # Retry LRCLIB alignment on full audio (handles MVs with >95s spoken intro skits)
+            if has_synced_to_align and lrc_match and full_word_anchors:
+                offset_sec, anchor_hits = align_lrc_with_whisper_words(
+                    lrc_match["syncedLyrics"], full_word_anchors, total_dur
+                )
+                if offset_sec is not None and anchor_hits >= 3:
+                    aligned_lrc = parse_lrc_lines(
+                        lrc_match["syncedLyrics"], total_duration_sec=total_dur, offset_sec=offset_sec
+                    )
+                    aligned_lrc = trim_colliding_lrc_intro(aligned_lrc, collected)
+                    if aligned_lrc:
+                        first_lrc_start = aligned_lrc[0]["start"]
+                        last_lrc_end = aligned_lrc[-1]["end"]
+                        intro_segs = [
+                            {
+                                "start": s["start"],
+                                "end": min(s["end"], round(first_lrc_start - 0.08, 3)),
+                                "text": s["text"],
+                            }
+                            for s in collected
+                            if s["start"] < first_lrc_start - 0.45 and min(s["end"], first_lrc_start - 0.08) > s["start"] + 0.25
+                        ]
+                        outro_segs = [s for s in collected if s["start"] >= last_lrc_end + 1.5]
+                        collected = intro_segs + aligned_lrc + outro_segs
+                        source_used = "lrclib"
+                        log.info(
+                            "[%s] Full-pass aligned LRCLIB lyrics with offset %+0.2fs (%d anchors, +%d intro segs)",
+                            job_id[:8],
+                            offset_sec,
+                            anchor_hits,
+                            len(intro_segs),
+                        )
 
         cache_file = whisper_cache_path(video_id, model_name)
         cache_payload = {

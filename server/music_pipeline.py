@@ -259,18 +259,27 @@ def parse_lrc_lines(lrc_text: str, total_duration_sec: float = 0.0, offset_sec: 
         if not lyric or ts < -0.5:
             continue
         start = max(0.0, ts)
-        # Find next timestamp (even an empty instrumental marker `[mm:ss.xx]` acts as an end cap!)
-        next_ts: Optional[float] = None
+        next_lyric_ts: Optional[float] = None
+        next_blank_ts: Optional[float] = None
         for j in range(idx + 1, len(timed_entries)):
             cand_ts = max(0.0, timed_entries[j][0])
-            if cand_ts > start + 0.15:
-                next_ts = cand_ts
+            if cand_ts <= start + 0.15:
+                continue
+            if timed_entries[j][1]:
+                next_lyric_ts = cand_ts
                 break
+            if next_blank_ts is None:
+                next_blank_ts = cand_ts
 
-        natural_dur = max(1.4, min(5.2, len(lyric) * 0.08 + 0.9))
+        natural_dur = max(2.2, min(5.2, len(lyric) * 0.085 + 1.0))
         end = start + natural_dur
-        if next_ts is not None:
-            end = min(next_ts, max(start + 0.35, next_ts if next_ts - start <= 4.8 else end))
+        if next_blank_ts is not None:
+            # Respect empty instrumental marker, but never chop a sung line shorter than 2.6s
+            end = max(start + min(2.6, natural_dur), min(end, next_blank_ts))
+            if next_lyric_ts is not None:
+                end = min(end, next_lyric_ts)
+        elif next_lyric_ts is not None:
+            end = min(next_lyric_ts, next_lyric_ts if next_lyric_ts - start <= 4.8 else end)
         if total_duration_sec > 0:
             end = min(total_duration_sec, end)
         end = max(start + 0.35, end)
@@ -284,6 +293,35 @@ def parse_lrc_lines(lrc_text: str, total_duration_sec: float = 0.0, offset_sec: 
         )
 
     return segments
+
+
+def trim_colliding_lrc_intro(
+    aligned_lrc: List[Dict[str, Any]],
+    whisper_segments: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Drop early album-only LRC ad-libs that collide with unrelated spoken intro dialogue."""
+    if not aligned_lrc or not whisper_segments:
+        return aligned_lrc
+
+    song_start_idx = 0
+    for idx in range(min(5, len(aligned_lrc))):
+        lrc_seg = aligned_lrc[idx]
+        lrc_toks = normalize_tokens(lrc_seg["text"])
+        overlap_w = [
+            ws
+            for ws in whisper_segments
+            if ws["end"] > lrc_seg["start"] - 1.2 and ws["start"] < lrc_seg["end"] + 1.2
+        ]
+        if not overlap_w:
+            break
+        w_toks = normalize_tokens(" ".join(ws["text"] for ws in overlap_w))
+        if _token_overlap_ratio(lrc_toks, w_toks) >= 0.34:
+            song_start_idx = idx
+            break
+        if len(w_toks) >= 4:
+            song_start_idx = idx + 1
+
+    return aligned_lrc[song_start_idx:] or aligned_lrc
 
 
 def align_lrc_with_whisper_words(

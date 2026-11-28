@@ -832,14 +832,21 @@ async function startVideoPipeline(params, tabId) {
         }
       }
 
-      // Browser-native LRCLIB check for music videos with no YouTube captions (works even if Whisper server is off)
+      // For music videos with NO YouTube captions at all:
+      // Prefer local server audio-anchored LRCLIB alignment when server is online (prevents MV intro drift
+      // like We Will Rock You +5.3s); fall back to direct browser LRCLIB when server is offline.
       if (!segments && !forceWhisper && isLikelyMusicVideo(musicMeta)) {
-        session.statusText = 'Поиск точного текста песни (LRCLIB)...';
-        broadcastToSessionTabs(session, { type: 'SUBTITLES_STATE', state: serializeSession(session) });
-        const lrcSegs = await tryFetchLrclibSegmentsInBrowser(musicMeta, null, session.abortController.signal);
-        if (lrcSegs) {
-          segments = lrcSegs;
-          sourceKind = 'lrclib';
+        const serverOnline =
+          settings.autoWhisperOnMissing &&
+          (await checkWhisperHealth(settings.whisperServerUrl)).online;
+        if (!serverOnline) {
+          session.statusText = 'Поиск точного текста песни (LRCLIB)...';
+          broadcastToSessionTabs(session, { type: 'SUBTITLES_STATE', state: serializeSession(session) });
+          const lrcSegs = await tryFetchLrclibSegmentsInBrowser(musicMeta, null, session.abortController.signal);
+          if (lrcSegs) {
+            segments = lrcSegs;
+            sourceKind = 'lrclib';
+          }
         }
       }
 
